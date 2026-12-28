@@ -159,9 +159,9 @@ class CarbonF03F04F06Test extends TestCase
                 'ip' => '10.0.0.5', 'gateway' => '10.0.0.1', 'subnet_mask' => $bad,
             ]);
             $this->fail('Expected exception');
-        } catch (\Exception $e) {
-            $this->assertSame('Failed to configure network.', $e->getMessage());
-            $this->assertInstanceOf(\InvalidArgumentException::class, $e->getPrevious());
+        } catch (\InvalidArgumentException $e) {
+            // LPX-QA1-006: input validation errors are no longer rewrapped.
+            $this->assertSame('Invalid cloud-init value for [subnet_mask].', $e->getMessage());
         }
         $this->assertSame([], $calls);
     }
@@ -197,8 +197,8 @@ class CarbonF03F04F06Test extends TestCase
                     'ip' => '10.0.0.5', 'gateway' => '10.0.0.1', $field => "1.1.1.1\nciuser=root",
                 ]);
                 $this->fail("Expected exception for {$field}");
-            } catch (\Exception $e) {
-                $this->assertSame('Failed to configure network.', $e->getMessage());
+            } catch (\InvalidArgumentException $e) {
+                $this->assertSame("Invalid cloud-init value for [{$field}].", $e->getMessage());
             }
             $this->assertSame([], $calls);
         }
@@ -354,7 +354,7 @@ class CarbonF03F04F06Test extends TestCase
     private function attach(array &$calls, mixed $size): array
     {
         $responder = fn (string $m, string $p) => $m === 'GET'
-            ? ['data' => ['scsi0' => 'local-lvm:vm-100-disk-0']]
+            ? ['data' => ['scsi0' => 'local-lvm:vm-100-disk-0', 'digest' => str_repeat('d1', 20)]]
             : ['data' => null];
 
         return $this->node($calls, $responder)->attachDisk('pve1', 100, ['storage' => 'local-lvm', 'size' => $size]);
@@ -384,7 +384,7 @@ class CarbonF03F04F06Test extends TestCase
 
         $this->assertTrue($r['success'], json_encode($r));
         $post = $this->writes($calls)[0];
-        $this->assertSame(['scsi1' => "local-lvm:{$expectedGiB}"], $post['data']);
+        $this->assertSame(['scsi1' => "local-lvm:{$expectedGiB}", 'digest' => str_repeat('d1', 20)], $post['data']);
     }
 
     /** @return array<string, array{mixed}> */

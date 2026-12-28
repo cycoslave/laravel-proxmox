@@ -50,7 +50,7 @@ Add the corresponding values to your `.env`:
 PROXMOX_CONNECTION=primary
 PROXMOX_HOST=192.168.1.10
 PROXMOX_PORT=8006
-PROXMOX_USER=root
+PROXMOX_USER=root      # user name only; the realm goes in PROXMOX_REALM (a trailing "@<realm>" is tolerated)
 PROXMOX_REALM=pam
 PROXMOX_PASSWORD=
 
@@ -338,6 +338,13 @@ ProxmoxNode::createAptUpdate(array $data);
 
 ### Ceph
 
+The Ceph wrappers use the routes documented for PVE 8 and 9. Flag operations are
+cluster-wide; the `$node` argument is retained for compatibility. `cephFlags()`
+returns the API's list of flag statuses instead of the legacy string. Pass `[]`
+as the last argument to `setCephFlags()`; the wrapper sends `value=true`.
+`createCephMgr()` takes an optional `id` in `$data` and `createCephMon()` an
+optional `monid`; both default to `$node`.
+
 ```php
 ProxmoxNode::ceph(string $node);
 ProxmoxNode::cephFlags(string $node);
@@ -355,7 +362,7 @@ ProxmoxNode::cephOsdIn(string $node, int $osdid, array $data);
 ProxmoxNode::cephOsdOut(string $node, int $osdid, array $data);
 ProxmoxNode::getCephPools(string $node);
 ProxmoxNode::createCephPool(string $node, array $data);
-ProxmoxNode::destroyCephPool(string $node, string $name);   // DELETE nodes/{node}/ceph/pools/{name}
+ProxmoxNode::destroyCephPool(string $node, string $name);   // DELETE nodes/{node}/ceph/pool/{name}
 ProxmoxNode::cephConfig(string $node);
 ProxmoxNode::cephCrush(string $node);
 ProxmoxNode::cephDisks(string $node);
@@ -371,7 +378,7 @@ ProxmoxNode::cephStatus(string $node);
 
 ```php
 ProxmoxNode::getDisks(string $node);
-ProxmoxNode::disk(string $node, array $data);
+ProxmoxNode::disk(string $node, array $data);   // initialise disk with GPT: POST nodes/{node}/disks/initgpt
 ProxmoxNode::disksList(string $node);
 ProxmoxNode::disksSmart(string $node, ?string $disk = null);
 ```
@@ -505,7 +512,7 @@ ProxmoxNode::qemuStart(string $node, int $vmid, array $data = []);
 ProxmoxNode::qemuStop(string $node, int $vmid, array $data = []);
 ProxmoxNode::qemuReboot(string $node, int $vmid, array $data = []);
 ProxmoxNode::qemuSuspend(string $node, int $vmid, array $data = []);
-ProxmoxNode::qemuAgent(string $node, int $vmid, array $data = []);
+ProxmoxNode::qemuAgent(string $node, int $vmid, array $data = []);  // POST nodes/{node}/qemu/{vmid}/agent, e.g. ['command' => 'ping']
 ProxmoxNode::qemuAgentExec(string $node, int $vmid, array $data = []); // ⚠ remote command execution — see "Remote command execution" under Security Vulnerabilities
 ProxmoxNode::qemuAgentSetUserPassword(string $node, int $vmid, array $data = []);
 ProxmoxNode::qemuClone(string $node, int $vmid, array $data = []);
@@ -540,9 +547,12 @@ ProxmoxNode::replicationStatus(string $node, string $id);
 
 ### Scan
 
+`scanGlusterfs()` requires a server and is only for PVE 8 and earlier. PVE 9
+removed GlusterFS support and has no corresponding API route.
+
 ```php
 ProxmoxNode::scan(string $node);
-ProxmoxNode::scanGlusterfs(string $node);
+ProxmoxNode::scanGlusterfs(string $node, string $server);
 ProxmoxNode::scanIscsi(string $node);
 ProxmoxNode::scanLvm(string $node);
 ProxmoxNode::scanLvmthin(string $node);
@@ -572,9 +582,9 @@ ProxmoxNode::storageContent(string $node, string $storage, array $data = []);
 ProxmoxNode::storageContentVolume(string $node, string $storage, string $volume);
 ProxmoxNode::copyStorageContentVolume(string $node, string $storage, string $volume, array $data = []);
 ProxmoxNode::deleteStorageContentVolume(string $node, string $storage, string $volume);
-ProxmoxNode::storageRRD(string $node);
-ProxmoxNode::storageRRDdata(string $node);
-ProxmoxNode::storageStatus(string $node);
+ProxmoxNode::storageRRD(string $node, string $storage, array $params = []);     // GET nodes/{node}/storage/{storage}/rrd
+ProxmoxNode::storageRRDdata(string $node, string $storage, array $params = []); // GET nodes/{node}/storage/{storage}/rrddata
+ProxmoxNode::storageStatus(string $node, string $storage);                      // GET nodes/{node}/storage/{storage}/status
 ProxmoxNode::storageUpload(string $node, string $storage, array $data = []);   // POST nodes/{node}/storage/{storage}/upload
 ```
 
@@ -635,6 +645,15 @@ Callers **must** treat any application code path that reaches `execute()` or
 - Add your own application-level authorization/audit-logging in front of
   any controller or job that calls these two methods — the package does
   not do this for you.
+
+### Exception traces
+
+Credential- and payload-bearing parameters in the transport are marked
+`#[\SensitiveParameter]`, so PHP replaces them in exception traces. Wrapper
+methods outside the transport, and your own code, can still put request data
+into trace arguments. In production set `zend.exception_ignore_args = On`
+(the `php.ini-production` default) so traces carry no arguments at all, and do
+not log or dump client objects.
 
 ## Credits
 

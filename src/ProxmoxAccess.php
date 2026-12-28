@@ -31,18 +31,28 @@ class ProxmoxAccess
     /** @var array<string, true> Hosts a TLS-disabled warning has already been logged for (SAST-007 log-noise fix). */
     private static array $tlsWarnedHosts = [];
 
+    // LPX-QA2-007 (CWE-499): credentials are wrapped in SensitiveParameterValue
+    // so var_export(), (array) casts, print_r()/var_dump() and json_encode()
+    // of the object never show them, and serialize() refuses the object.
+    private ?\SensitiveParameterValue $password;
+    private ?\SensitiveParameterValue $tokenId;
+    private ?\SensitiveParameterValue $tokenSecret;
+
     public function __construct(
         protected string  $host,
         protected int     $port        = 8006,
         protected string  $username    = 'root',
         protected string  $realm       = 'pam',
-        #[\SensitiveParameter] protected ?string $password    = null,
-        #[\SensitiveParameter] protected ?string $tokenId     = null,
-        #[\SensitiveParameter] protected ?string $tokenSecret = null,
+        #[\SensitiveParameter] ?string $password    = null,
+        #[\SensitiveParameter] ?string $tokenId     = null,
+        #[\SensitiveParameter] ?string $tokenSecret = null,
         protected bool    $verifyTls   = true,
         protected int     $timeout     = 10,
         protected ?string $pinnedPublicKey = null,
     ) {
+        $this->password    = self::wrapSecret($password);
+        $this->tokenId     = self::wrapSecret($tokenId);
+        $this->tokenSecret = self::wrapSecret($tokenSecret);
         // F-02 (CWE-918): host/port are interpolated into the base URL, so a
         // value such as "attacker.example/collect?" would move the request
         // (and its credentials) to another origin. Validate before anything
@@ -153,6 +163,63 @@ class ProxmoxAccess
     }
 
     // -------------------------------------------------------------------------
+    // Credential storage (LPX-QA2-007)
+    // -------------------------------------------------------------------------
+
+    private static function wrapSecret(#[\SensitiveParameter] ?string $value): ?\SensitiveParameterValue
+    {
+        return $value === null || $value === '' ? null : new \SensitiveParameterValue($value);
+    }
+
+    private static function unwrapSecret(?\SensitiveParameterValue $value): string
+    {
+        return $value === null ? '' : (string) $value->getValue();
+    }
+
+    private function passwordValue(): string
+    {
+        return self::unwrapSecret($this->password);
+    }
+
+    private function tokenIdValue(): string
+    {
+        return self::unwrapSecret($this->tokenId);
+    }
+
+    private function tokenSecretValue(): string
+    {
+        return self::unwrapSecret($this->tokenSecret);
+    }
+
+    /**
+     * LPX-QA2-007 (CWE-499): a client holds live credentials (and possibly a
+     * session ticket). Putting it in a queued job, cache entry or session
+     * would write them to that backend, so serialisation is refused with a
+     * clear message. Store the connection name and resolve the client from
+     * ProxmoxManager where it is needed instead.
+     *
+     * @return never
+     */
+    public function __serialize(): array
+    {
+        throw new \LogicException(
+            'Serialization of ' . self::class . ' is not allowed: it holds Proxmox credentials. '
+            . 'Serialize the connection name and resolve the client from ProxmoxManager instead.'
+        );
+    }
+
+    /**
+     * Refuse to rebuild a client from serialized data (no credential or host
+     * injection through a crafted payload).
+     *
+     * @param  array<string, mixed> $data
+     */
+    public function __unserialize(array $data): void
+    {
+        throw new \LogicException('Unserialization of ' . self::class . ' is not allowed.');
+    }
+
+    // -------------------------------------------------------------------------
     // Debug protection
     // -------------------------------------------------------------------------
 
@@ -249,6 +316,41 @@ class ProxmoxAccess
     // -------------------------------------------------------------------------
 
     /**
+     * LPX-QA2-006 (CWE-22): the public get/post/put/delete verbs take a raw
+     * API path. libcurl collapses "../" before sending, so a path built from
+     * an untrusted value could leave the intended resource, or /api2/json
+     * altogether, carrying the integration's credentials. Reject:
+     *   - whitespace, control characters, '\', '?' and '#' (query data goes
+     *     in the params array, never in the path);
+     *   - any '.' or '..' segment, also when percent-encoded (decoded up to
+     *     three times, and split again on a decoded '/').
+     * The message never echoes the path.
+     *
+     * @throws \InvalidArgumentException
+     */
+    private static function assertSafeApiPath(string $path): void
+    {
+        if (preg_match('/[\x00-\x20\x7F?#\\\\]/', $path) === 1) {
+            throw new \InvalidArgumentException(
+                'Proxmox API path must not contain whitespace, control characters, "\\", "?" or "#".'
+            );
+        }
+
+        foreach (explode('/', $path) as $segment) {
+            $decoded = $segment;
+            for ($i = 0; $i < 3 && str_contains($decoded, '%'); $i++) {
+                $decoded = rawurldecode($decoded);
+            }
+
+            foreach (preg_split('#[/\\\\]#', $decoded) as $part) {
+                if ($part === '.' || $part === '..') {
+                    throw new \InvalidArgumentException('Proxmox API path must not contain "." or ".." segments.');
+                }
+            }
+        }
+    }
+
+    /**
      * Build the full URL, attach auth headers, and dispatch via HttpClient.
      *
      * SAST-008 (CWE-613): a ticket can be invalidated server-side before our
@@ -263,6 +365,8 @@ class ProxmoxAccess
      */
     protected function request(string $method, string $path, #[\SensitiveParameter] array $payload = []): array
     {
+        self::assertSafeApiPath($path);
+
         $url     = $this->baseUrl() . '/' . ltrim($path, '/');
         $headers = $this->authHeaders();   // resolved by Authenticator trait
 

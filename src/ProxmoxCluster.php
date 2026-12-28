@@ -624,12 +624,13 @@ class ProxmoxCluster
     }
 
     /**
-     * Update cluster firewall settings
+     * Update cluster firewall options.
+     * PUT /api2/json/cluster/firewall/options
      * @throws \Exception
      */
     public function updateFirewallSettings($data)
     {
-        $response = $this->client->put('cluster/firewall', $data);
+        $response = $this->client->put('cluster/firewall/options', $data);
 
         if (!ResponseHelper::hasData($response)){
             return ResponseHelper::generate(false,'Cluster firewall update fail.');

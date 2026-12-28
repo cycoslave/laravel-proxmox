@@ -256,7 +256,11 @@ class AuthenticatorTest extends TestCase
             // ProxmoxAccess so the test genuinely forces expiry.
             public function expireTicket(): void
             {
-                foreach (['ticket' => 'PVE:root@pam:OLD', 'csrf' => 'OLD-CSRF', 'ticketExpiry' => time() - 1] as $prop => $value) {
+                foreach ([
+                    'ticket'       => new \SensitiveParameterValue('PVE:root@pam:OLD'),
+                    'csrf'         => new \SensitiveParameterValue('OLD-CSRF'),
+                    'ticketExpiry' => time() - 1,
+                ] as $prop => $value) {
                     $ref = new \ReflectionProperty(ProxmoxAccess::class, $prop);
                     $ref->setAccessible(true);
                     $ref->setValue($this, $value);

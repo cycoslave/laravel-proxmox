@@ -9,8 +9,8 @@ use Cycoslave\Proxmox\Exceptions\ConnectionException;
  * HttpClient trait — raw cURL dispatcher.
  *
  * Throws typed exceptions so callers can distinguish error categories:
- *   - ConnectionException  : cURL / network-level failure
- *   - ApiException         : HTTP 4xx / 5xx or malformed JSON from Proxmox
+ *   - ConnectionException  : cURL / network-level failure, or cURL rejecting the request options
+ *   - ApiException         : any non-2xx HTTP status or malformed JSON from Proxmox
  */
 trait HttpClient
 {
@@ -41,6 +41,8 @@ trait HttpClient
             CURLOPT_CONNECTTIMEOUT => max(1, min(5, $this->timeout)),
             CURLOPT_TIMEOUT        => max(1, $this->timeout),
             CURLOPT_CUSTOMREQUEST  => $method,
+            // F-08: a redirect is a status to reject, never a hop to follow.
+            CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_HTTPHEADER     => $headers,
         ];
 
@@ -75,8 +77,10 @@ trait HttpClient
 
     /**
      * True when $value is, or (recursively) contains, a CURLFile / CURLStringFile.
+     *
+     * F-06 (CWE-209): $value is request payload; keep it out of exception traces.
      */
-    private function containsUploadFile(mixed $value): bool
+    private function containsUploadFile(#[\SensitiveParameter] mixed $value): bool
     {
         if ($value instanceof \CURLFile || $value instanceof \CURLStringFile) {
             return true;
@@ -98,12 +102,16 @@ trait HttpClient
      * POSTFIELDS. Scalars follow http_build_query() semantics (null skipped,
      * bool -> 1/0, nested arrays -> "a[b][c]"); upload files pass through.
      *
+     * F-06 (CWE-209): this helper can throw, and every (recursive) frame of
+     * the resulting trace would otherwise carry the original payload as its
+     * $params argument even though the callers mask theirs.
+     *
      * @param  array<array-key, mixed> $params
      * @return array<string, mixed>
      *
      * @throws \InvalidArgumentException  For values that cannot be form fields
      */
-    private function multipartFields(array $params, string $prefix = ''): array
+    private function multipartFields(#[\SensitiveParameter] array $params, string $prefix = ''): array
     {
         $fields = [];
 
@@ -140,7 +148,7 @@ trait HttpClient
      * @return array    Decoded JSON response body
      *
      * @throws ConnectionException  On cURL / network failure or timeout
-     * @throws ApiException         On HTTP 4xx/5xx or invalid JSON
+     * @throws ApiException         On any non-2xx HTTP status (redirects are not followed) or invalid JSON
      */
     protected function sendRequest(
         string $method,
@@ -148,16 +156,27 @@ trait HttpClient
         #[\SensitiveParameter] array  $params  = [],
         #[\SensitiveParameter] array  $headers = [],
     ): array {
-        $curl    = curl_init();
-        $options = $this->buildCurlOptions($method, $url, $params, $headers);
+        $curl = curl_init();
 
-        curl_setopt_array($curl, $options);
+        try {
+            $options = $this->buildCurlOptions($method, $url, $params, $headers);
 
-        $response = curl_exec($curl);
-        $httpCode = curl_getinfo($curl, CURLINFO_HTTP_CODE);
-        $error    = curl_error($curl);
-        $errno    = curl_errno($curl);
-        curl_close($curl);
+            // F-09 (CWE-252): a rejected option set must never be dispatched.
+            // Running curl_exec() on a half-configured handle could send a
+            // request without the intended timeout, TLS, pin or method options.
+            // The message is generic: curl_error() can embed host and paths.
+            if ($this->curlSetOptions($curl, $options) !== true) {
+                $setupErrno = curl_errno($curl);
+                throw new ConnectionException(
+                    "Proxmox cURL setup failed ({$setupErrno}): request options were rejected; nothing was sent.",
+                    $setupErrno,
+                );
+            }
+
+            [$response, $httpCode, $error, $errno] = $this->curlPerform($curl);
+        } finally {
+            curl_close($curl);
+        }
 
         if ($response === false || $error !== '') {
             // LPX-006: carry the curl errno as the exception code so logs can
@@ -169,9 +188,14 @@ trait HttpClient
             throw new ConnectionException("Proxmox cURL error ({$errno}): {$generic}", $errno);
         }
 
-        if ($httpCode >= 400) {
+        // F-08 (CWE-393): only 2xx acknowledges the request. A 3xx (redirects
+        // are never followed) or any other non-2xx status says nothing about
+        // whether the write happened, whatever JSON the body carries, so it is
+        // rejected before the body is parsed.
+        if ($httpCode < 200 || $httpCode >= 300) {
             // Redact query string (MED-2) and, per LPX-SAST-004, scheme/host/port:
             // log only the API path so uncaught exceptions never disclose the hypervisor.
+            // The Location header and the body are deliberately not reported.
             $safeUrl = (string) (parse_url(strtok($url, '?'), PHP_URL_PATH) ?: '/');
             throw new ApiException(
                 "Proxmox API HTTP {$httpCode} for: {$safeUrl}",
@@ -179,11 +203,62 @@ trait HttpClient
             );
         }
 
+        return $this->decodeJsonBody($response);
+    }
+
+    /**
+     * Apply the option array to a handle. Test seam for F-09: the real call
+     * cannot be made to fail on demand.
+     *
+     * @param  array<int, mixed> $options
+     * @return bool  True only when every option was accepted
+     */
+    protected function curlSetOptions(\CurlHandle $curl, #[\SensitiveParameter] array $options): bool
+    {
+        return curl_setopt_array($curl, $options);
+    }
+
+    /**
+     * Execute the prepared handle and collect everything sendRequest() needs
+     * from it. Test seam for F-08: the only place curl_exec() is called.
+     *
+     * @return array{0: string|bool, 1: int, 2: string, 3: int}  response, HTTP status, curl_error(), curl_errno()
+     */
+    protected function curlPerform(\CurlHandle $curl): array
+    {
+        $response = curl_exec($curl);
+
+        return [
+            $response,
+            (int) curl_getinfo($curl, CURLINFO_HTTP_CODE),
+            curl_error($curl),
+            curl_errno($curl),
+        ];
+    }
+
+    /**
+     * Decode a successful Proxmox response body.
+     *
+     * @return array<array-key, mixed>
+     * @throws ApiException  On invalid JSON or a JSON body that is not an object/array
+     */
+    protected function decodeJsonBody(#[\SensitiveParameter] string $response): array
+    {
         $decoded = json_decode($response, true);
 
         if (json_last_error() !== JSON_ERROR_NONE) {
             throw new ApiException(
                 'Proxmox API returned invalid JSON: ' . json_last_error_msg(),
+            );
+        }
+
+        // LPX-QA2-003 (CWE-248): valid JSON that is not an object/array
+        // (123, "x", true) used to be returned from this array-typed method
+        // and raised a TypeError, which escapes every catch (Exception).
+        // A JSON null body still maps to [].
+        if ($decoded !== null && ! is_array($decoded)) {
+            throw new ApiException(
+                'Proxmox API returned an unexpected JSON body: expected an object, got ' . get_debug_type($decoded) . '.',
             );
         }
 

@@ -3,6 +3,7 @@
 namespace Cycoslave\Proxmox\Tests\Unit;
 
 use Cycoslave\Proxmox\Exceptions\ApiException;
+use Cycoslave\Proxmox\Exceptions\ConnectionException;
 use Cycoslave\Proxmox\ProxmoxAccess;
 use Cycoslave\Proxmox\ProxmoxNode;
 use Illuminate\Support\Facades\Log;
@@ -15,6 +16,8 @@ use PHPUnit\Framework\TestCase;
  *  - a hardcoded ostype=l26 overwrote the guest's real ostype (win11, BSD, ...);
  *  - an unconditional hard status/stop (no graceful shutdown, not even a running check);
  *  - fixed 30-35 s synchronous sleep() calls and a wall-clock sleep(2) loop in deleteVM().
+ * Also F-05 of _reports/sast_sca_20261223.md (CWE-754): only a known graceful-shutdown failure on
+ * a guest re-read as 'running' may escalate to a hard stop; unknown state never does.
  *
  * HTTP is mocked at the ProxmoxAccess layer and the clock is virtual: sleeping advances
  * the fake time and is recorded, nothing really waits.
@@ -53,13 +56,15 @@ class CarbonF08Test extends TestCase
     /**
      * Fake PVE. $vm['status'] is the guest state. $tasks maps UPID => list of task-status
      * answers (last one repeats). $shutdownThrows makes POST status/shutdown raise an ApiException.
+     * $intercept(method, path) runs before the fake answers: it may throw, or return a response.
      *
      * @param array<string,mixed> $vm
      * @param array<string,array<int,array<string,mixed>>> $tasks
+     * @param null|\Closure(string, string): ?array $intercept
      */
-    private function access(array &$vm, array $tasks = [], bool $shutdownThrows = false, int $pingFailures = 0): ProxmoxAccess
+    private function access(array &$vm, array $tasks = [], bool $shutdownThrows = false, int $pingFailures = 0, ?\Closure $intercept = null): ProxmoxAccess
     {
-        return new class($this->calls, $vm, $tasks, $shutdownThrows, $pingFailures) extends ProxmoxAccess {
+        return new class($this->calls, $vm, $tasks, $shutdownThrows, $pingFailures, $intercept) extends ProxmoxAccess {
             private int $pingsLeftToFail;
 
             public function __construct(
@@ -68,19 +73,24 @@ class CarbonF08Test extends TestCase
                 private array $tasks,
                 private bool $shutdownThrows,
                 int $pingFailures,
+                private ?\Closure $intercept,
             ) {
                 $this->pingsLeftToFail = $pingFailures;
                 parent::__construct(host: '127.0.0.1', tokenId: 'root@pam!tok', tokenSecret: 'uuid-secret');
             }
 
-            private function rec(string $m, string $p, array $d): void
+            private function rec(string $m, string $p, array $d): ?array
             {
                 $this->calls[] = ['method' => $m, 'path' => $p, 'data' => $d];
+
+                return $this->intercept === null ? null : ($this->intercept)($m, $p);
             }
 
             public function get(string $path, array $params = []): array
             {
-                $this->rec('GET', $path, $params);
+                if (($intercepted = $this->rec('GET', $path, $params)) !== null) {
+                    return $intercepted;
+                }
                 if (str_ends_with($path, '/status/current')) {
                     return ['data' => $this->vm['current'] ?? ['status' => $this->vm['status']]];
                 }
@@ -93,18 +103,20 @@ class CarbonF08Test extends TestCase
                     }
                     return ['data' => $answer];
                 }
+                return ['data' => null];
+            }
+
+            public function post(string $path, array $data = []): array
+            {
+                if (($intercepted = $this->rec('POST', $path, $data)) !== null) {
+                    return $intercepted;
+                }
                 if (str_ends_with($path, '/agent/ping')) {
                     if ($this->pingsLeftToFail-- > 0) {
                         throw new ApiException('QEMU guest agent is not running');
                     }
                     return ['data' => []];
                 }
-                return ['data' => null];
-            }
-
-            public function post(string $path, array $data = []): array
-            {
-                $this->rec('POST', $path, $data);
                 if (str_ends_with($path, '/status/shutdown')) {
                     if ($this->shutdownThrows) {
                         throw new ApiException('shutdown refused');
@@ -122,7 +134,9 @@ class CarbonF08Test extends TestCase
 
             public function delete(string $path, array $params = []): array
             {
-                $this->rec('DELETE', $path, $params);
+                if (($intercepted = $this->rec('DELETE', $path, $params)) !== null) {
+                    return $intercepted;
+                }
                 return ['data' => 'UPID:pve1:0000DEAD:00000001:6540F0A9:qmdestroy:100:root@pam:'];
             }
         };
@@ -288,16 +302,187 @@ class CarbonF08Test extends TestCase
     }
 
     #[Test]
-    public function rejected_shutdown_request_also_falls_back_to_hard_stop(): void
+    public function rejected_shutdown_request_does_not_fall_back_to_hard_stop(): void
     {
+        // F-05 (_reports/sast_sca_20261223.md): a refused request is not a guest failure.
         $vm = ['status' => 'running'];
         $tasks = [self::UPID_STOP => [self::ok()], self::UPID_START => [self::ok()]];
         $node = $this->node($this->access($vm, $tasks, shutdownThrows: true));
 
-        $node->fixGuestAgent('pve1', 100);
+        try {
+            $node->fixGuestAgent('pve1', 100);
+            $this->fail('Expected exception');
+        } catch (\Exception $e) {
+            $this->assertSame('Failed to fix guest agent.', $e->getMessage());
+            $this->assertInstanceOf(ApiException::class, $e->getPrevious());
+        }
 
-        $this->assertCount(1, $this->callsTo('/status/stop'));
+        $this->assertSame([], $this->callsTo('/status/stop'));
+        $this->assertSame([], $this->callsTo('/status/start'));
+    }
+
+    /** @return array<string, array{0: \Closure(string, string): ?array}> */
+    public static function lostObservations(): array
+    {
+        $taskPoll = '#/tasks/' . preg_quote(ProxmoxNode_F08_UPIDS::SHUTDOWN, '#') . '/status$#';
+
+        return [
+            'task poll transport outage' => [static function (string $m, string $p) use ($taskPoll): ?array {
+                if ($m === 'GET' && preg_match($taskPoll, $p)) {
+                    throw new ConnectionException('Proxmox cURL error (7): Could not connect to server', 7);
+                }
+                return null;
+            }],
+            'task poll permission error' => [static function (string $m, string $p) use ($taskPoll): ?array {
+                if ($m === 'GET' && preg_match($taskPoll, $p)) {
+                    throw new ApiException('Proxmox API HTTP 403 for: /api2/json/nodes/pve1/tasks', 403);
+                }
+                return null;
+            }],
+            'status poll outage without a UPID' => [static function (string $m, string $p): ?array {
+                if ($m === 'POST' && str_ends_with($p, '/status/shutdown')) {
+                    return ['data' => null];
+                }
+                if ($m === 'GET' && str_ends_with($p, '/status/current') && ProxmoxNode_F08_UPIDS::$statusReads++ > 0) {
+                    throw new ConnectionException('Proxmox cURL error (28): Timeout was reached', 28);
+                }
+                return null;
+            }],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('lostObservations')]
+    public function a_polling_outage_after_an_accepted_shutdown_never_hard_stops(\Closure $intercept): void
+    {
+        ProxmoxNode_F08_UPIDS::$statusReads = 0;
+        $vm = ['status' => 'running'];
+        $node = $this->node($this->access($vm, intercept: $intercept));
+
+        try {
+            $node->fixGuestAgent('pve1', 100);
+            $this->fail('Expected exception');
+        } catch (\Exception $e) {
+            $this->assertSame('Failed to fix guest agent.', $e->getMessage());
+            $this->assertStringContainsString('no hard stop', $e->getPrevious()->getMessage());
+        }
+
+        $this->assertCount(1, $this->callsTo('/status/shutdown'));
+        $this->assertSame([], $this->callsTo('/status/stop'), 'unknown state must not escalate');
+        $this->assertSame([], $this->callsTo('/status/start'));
+    }
+
+    #[Test]
+    public function delete_vm_force_does_not_hard_stop_or_delete_when_the_shutdown_task_cannot_be_observed(): void
+    {
+        $vm = ['status' => 'running'];
+        $intercept = static function (string $m, string $p): ?array {
+            if ($m === 'GET' && str_contains($p, '/tasks/')) {
+                throw new ConnectionException('Proxmox cURL error (7): Could not connect to server', 7);
+            }
+            return null;
+        };
+        $node = $this->node($this->access($vm, intercept: $intercept));
+
+        try {
+            $node->deleteVM('pve1', 100, force: true);
+            $this->fail('Expected exception');
+        } catch (\Exception $e) {
+            $this->assertSame('Failed to stop VM 100 within timeout period', $e->getMessage());
+        }
+
+        $this->assertSame([], $this->callsTo('/status/stop'));
+        $this->assertSame([], $this->callsTo('nodes/pve1/qemu/100', 'DELETE'));
+    }
+
+    #[Test]
+    public function a_failed_shutdown_whose_state_cannot_be_re_read_never_hard_stops(): void
+    {
+        $vm = ['status' => 'running'];
+        $tasks = [self::UPID_SHUTDOWN => [['status' => 'stopped', 'exitstatus' => 'VM quit/powerdown failed']]];
+        $intercept = static function (string $m, string $p): ?array {
+            if ($m === 'GET' && str_ends_with($p, '/status/current') && ProxmoxNode_F08_UPIDS::$statusReads++ > 0) {
+                throw new ApiException('Proxmox API HTTP 500 for: /api2/json/nodes/pve1/qemu/100/status/current', 500);
+            }
+            return null;
+        };
+        ProxmoxNode_F08_UPIDS::$statusReads = 0;
+        $node = $this->node($this->access($vm, $tasks, intercept: $intercept));
+
+        try {
+            $node->fixGuestAgent('pve1', 100);
+            $this->fail('Expected exception');
+        } catch (\Exception) {
+            $this->addToAssertionCount(1);
+        }
+
+        $this->assertSame([], $this->callsTo('/status/stop'));
+    }
+
+    #[Test]
+    public function a_failed_shutdown_with_an_unrecognised_state_never_hard_stops(): void
+    {
+        $vm = ['status' => 'running'];
+        $tasks = [self::UPID_SHUTDOWN => [['status' => 'stopped', 'exitstatus' => 'VM quit/powerdown failed']]];
+        $intercept = static function (string $m, string $p): ?array {
+            if ($m === 'GET' && str_ends_with($p, '/status/current') && ProxmoxNode_F08_UPIDS::$statusReads++ > 0) {
+                return ['data' => ['name' => 'vm']];
+            }
+            return null;
+        };
+        ProxmoxNode_F08_UPIDS::$statusReads = 0;
+        $node = $this->node($this->access($vm, $tasks, intercept: $intercept));
+
+        try {
+            $node->fixGuestAgent('pve1', 100);
+            $this->fail('Expected exception');
+        } catch (\Exception) {
+            $this->addToAssertionCount(1);
+        }
+
+        $this->assertSame([], $this->callsTo('/status/stop'));
+    }
+
+    #[Test]
+    public function a_failed_shutdown_task_whose_guest_is_already_stopped_is_treated_as_graceful(): void
+    {
+        $vm = ['status' => 'running'];
+        $tasks = [
+            self::UPID_SHUTDOWN => [['status' => 'stopped', 'exitstatus' => 'unexpected status']],
+            self::UPID_START    => [self::ok()],
+        ];
+        $intercept = static function (string $m, string $p): ?array {
+            if ($m === 'GET' && str_ends_with($p, '/status/current') && ProxmoxNode_F08_UPIDS::$statusReads++ > 0) {
+                return ['data' => ['status' => 'stopped']];
+            }
+            return null;
+        };
+        ProxmoxNode_F08_UPIDS::$statusReads = 0;
+        $node = $this->node($this->access($vm, $tasks, intercept: $intercept));
+
+        $result = $node->fixGuestAgent('pve1', 100);
+
+        $this->assertTrue($result['vm_restarted']);
+        $this->assertSame([], $this->callsTo('/status/stop'));
         $this->assertCount(1, $this->callsTo('/status/start'));
+    }
+
+    #[Test]
+    public function the_hard_stop_fallback_can_be_disabled(): void
+    {
+        $vm = ['status' => 'running'];
+        $tasks = [self::UPID_SHUTDOWN => [['status' => 'stopped', 'exitstatus' => 'VM quit/powerdown failed']]];
+        $node = $this->node($this->access($vm, $tasks));
+        (new \ReflectionProperty(ProxmoxNode::class, 'guestHardStopFallback'))->setValue($node, false);
+
+        try {
+            $node->fixGuestAgent('pve1', 100);
+            $this->fail('Expected exception');
+        } catch (\Exception $e) {
+            $this->assertStringContainsString('hard-stop fallback is disabled', $e->getPrevious()->getMessage());
+        }
+
+        $this->assertSame([], $this->callsTo('/status/stop'));
     }
 
     #[Test]
@@ -526,4 +711,7 @@ final class ProxmoxNode_F08_UPIDS
     public const SHUTDOWN = 'UPID:pve1:00001A2B:0003C4D5:6540F0A1:qmshutdown:100:root@pam:';
     public const STOP     = 'UPID:pve1:00001A2C:0003C4D6:6540F0A2:qmstop:100:root@pam:';
     public const START    = 'UPID:pve1:00001A2D:0003C4D7:6540F0A3:qmstart:100:root@pam:';
+
+    /** Counts status/current reads in F-05 intercepts (the first read is the pre-stop check). */
+    public static int $statusReads = 0;
 }

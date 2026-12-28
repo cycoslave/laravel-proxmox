@@ -2,6 +2,7 @@
 
 namespace Cycoslave\Proxmox\Traits;
 
+use Cycoslave\Proxmox\Exceptions\ApiException;
 use Cycoslave\Proxmox\Exceptions\AuthenticationException;
 use Cycoslave\Proxmox\Exceptions\ProxmoxException;
 use Cycoslave\Proxmox\Support\LogRedactor;
@@ -35,13 +36,42 @@ trait Authenticator
     // freshly issued ticket — so a stale/revoked ticket self-heals on the
     // next call instead of wedging every subsequent request until the
     // local TTL happens to expire.
-    private ?string $ticket       = null;
-    private ?string $csrf         = null;
-    private ?int    $ticketExpiry = null;
+    //
+    // F-01 (CWE-200): the live ticket and CSRF token are wrapped in
+    // SensitiveParameterValue, like the configured credentials, so that
+    // var_export(), (array) casts and json_encode() of an authenticated
+    // client never contain them. They are unwrapped only to build headers.
+    private ?\SensitiveParameterValue $ticket = null;
+    private ?\SensitiveParameterValue $csrf   = null;
+    private ?int $ticketExpiry                = null;
+
+    // LPX-QA2-007: the using class stores credentials as SensitiveParameterValue
+    // and exposes them only through these accessors ('' when unset).
+    abstract private function passwordValue(): string;
+    abstract private function tokenIdValue(): string;
+    abstract private function tokenSecretValue(): string;
 
     protected function usingTokenAuth(): bool
     {
-        return ! empty($this->tokenId) && ! empty($this->tokenSecret);
+        return $this->tokenIdValue() !== '' && $this->tokenSecretValue() !== '';
+    }
+
+    /**
+     * LPX-QA2-002 (CWE-636): exactly one of token id / token secret set is a
+     * misconfiguration. It must not silently fall back to password (ticket)
+     * login, which would run the integration as the password user (default
+     * root@pam) instead of the intended least-privilege token.
+     *
+     * @throws AuthenticationException
+     */
+    protected function assertTokenConfigComplete(): void
+    {
+        if (($this->tokenIdValue() === '') !== ($this->tokenSecretValue() === '')) {
+            throw new AuthenticationException(
+                'Proxmox API token auth is half-configured: set both PROXMOX_TOKEN_ID and '
+                . 'PROXMOX_TOKEN_SECRET, or neither. Refusing to fall back to password login.'
+            );
+        }
     }
 
     /**
@@ -53,14 +83,19 @@ trait Authenticator
      */
     protected function authHeaders(): array
     {
+        $this->assertTokenConfigComplete();
+
         if ($this->usingTokenAuth()) {
+            $tokenId     = $this->tokenIdValue();
+            $tokenSecret = $this->tokenSecretValue();
+
             // F-05 (CWE-113): CR/LF/NUL in a header value would let a caller
             // smuggle extra headers / a second request onto the wire.
-            $this->assertSafeHeaderValue((string) $this->tokenId, 'API token id');
-            $this->assertSafeHeaderValue((string) $this->tokenSecret, 'API token secret');
+            $this->assertSafeHeaderValue($tokenId, 'API token id');
+            $this->assertSafeHeaderValue($tokenSecret, 'API token secret');
 
             return [
-                "Authorization: PVEAPIToken={$this->tokenId}={$this->tokenSecret}",
+                "Authorization: PVEAPIToken={$tokenId}={$tokenSecret}",
             ];
         }
 
@@ -68,12 +103,15 @@ trait Authenticator
             $this->loginWithTicket();
         }
 
-        $this->assertSafeHeaderValue((string) $this->ticket, 'ticket');
-        $this->assertSafeHeaderValue((string) $this->csrf, 'CSRF token');
+        $ticket = $this->ticket === null ? '' : (string) $this->ticket->getValue();
+        $csrf   = $this->csrf === null ? '' : (string) $this->csrf->getValue();
+
+        $this->assertSafeHeaderValue($ticket, 'ticket');
+        $this->assertSafeHeaderValue($csrf, 'CSRF token');
 
         return [
-            'Cookie: PVEAuthCookie=' . $this->ticket,
-            'CSRFPreventionToken: '  . $this->csrf,
+            'Cookie: PVEAuthCookie=' . $ticket,
+            'CSRFPreventionToken: '  . $csrf,
         ];
     }
 
@@ -101,7 +139,9 @@ trait Authenticator
      */
     protected function loginWithTicket(): void
     {
-        if (empty($this->password)) {
+        $password = $this->passwordValue();
+
+        if ($password === '') {
             throw new AuthenticationException(
                 'Proxmox ticket auth requires a password; none is configured. ' .
                 'Set PROXMOX_PASSWORD or use API token auth instead.'
@@ -110,8 +150,8 @@ trait Authenticator
 
         $url  = $this->baseUrl() . '/access/ticket';
         $data = [
-            'username' => "{$this->username}@{$this->realm}",
-            'password' => $this->password,
+            'username' => $this->loginUserId(),
+            'password' => $password,
         ];
 
         try {
@@ -128,6 +168,17 @@ trait Authenticator
                 'endpoint' => LogRedactor::endpointId((string) $this->host, (int) $this->port),
                 ...LogRedactor::exceptionContext($e),
             ]);
+
+            // LPX-QA1-001: a 401/403 from /access/ticket means the API was
+            // reached and refused the credentials; report that instead of a
+            // reachability failure.
+            if ($e instanceof ApiException && in_array($e->getCode(), [401, 403], true)) {
+                throw new AuthenticationException(
+                    'Proxmox ticket authentication failed: the Proxmox API rejected the credentials '
+                    . '(check PROXMOX_USER, PROXMOX_REALM and PROXMOX_PASSWORD).',
+                    previous: $e,
+                );
+            }
 
             throw new AuthenticationException(
                 'Proxmox ticket authentication failed: unable to reach the Proxmox API.',
@@ -153,9 +204,72 @@ trait Authenticator
         $this->assertSafeHeaderValue($response['data']['ticket'], 'ticket');
         $this->assertSafeHeaderValue($response['data']['CSRFPreventionToken'], 'CSRF token');
 
-        $this->ticket       = $response['data']['ticket'];
-        $this->csrf         = $response['data']['CSRFPreventionToken'];
+        $this->ticket       = new \SensitiveParameterValue($response['data']['ticket']);
+        $this->csrf         = new \SensitiveParameterValue($response['data']['CSRFPreventionToken']);
         $this->ticketExpiry = time() + self::TICKET_TTL_SECONDS - self::TICKET_TTL_SAFETY_MARGIN;
+    }
+
+    /**
+     * The PVE userid (`<name>@<realm>`) sent to POST /access/ticket.
+     *
+     * LPX-QA1-001: the config docs once showed PROXMOX_USER=root@pam next to
+     * PROXMOX_REALM=pam, which produced the userid "root@pam@pam" and a login
+     * that could never succeed. A username that already ends in "@<realm>"
+     * is used as is. Any other '@' is left alone: names in the pve realm may
+     * themselves contain '@' (e.g. "jane@example.com@pve").
+     *
+     * LPX-QA2-009: a username whose suffix names a *different* realm used to
+     * be sent as e.g. "root@pve@pam", and the failed login then blamed the
+     * password. These cases now fail before anything is sent, with a message
+     * that names the realm mismatch:
+     *   - the suffix is the configured realm in another letter case
+     *     ("root@PAM" with realm "pam");
+     *   - the suffix is a built-in realm ("pam" or "pve") other than the
+     *     configured one ("root@pve" with realm "pam"). Neither built-in
+     *     realm is a plausible tail of a legitimate name containing '@'.
+     * An empty realm is only accepted when the username already carries one.
+     *
+     * @throws AuthenticationException
+     */
+    protected function loginUserId(): string
+    {
+        $username = $this->username;
+        $realm    = $this->realm;
+
+        if ($username === '') {
+            throw new AuthenticationException('Proxmox ticket auth requires a username (PROXMOX_USER is empty).');
+        }
+
+        $at   = strrpos($username, '@');
+        $tail = $at === false ? null : substr($username, $at + 1);
+
+        if ($realm === '') {
+            if ($tail === null || $tail === '' || $at === 0) {
+                throw new AuthenticationException(
+                    'Proxmox ticket auth requires a realm: set PROXMOX_REALM, or give PROXMOX_USER as "<name>@<realm>".'
+                );
+            }
+
+            return $username;
+        }
+
+        if ($tail === $realm && $at > 0) {
+            return $username;
+        }
+
+        if ($tail !== null && $tail !== '' && $at > 0 && (
+            strcasecmp($tail, $realm) === 0
+            || in_array(strtolower($tail), ['pam', 'pve'], true)
+        )) {
+            throw new AuthenticationException(sprintf(
+                'Proxmox ticket auth: PROXMOX_USER ends in realm "@%s" but PROXMOX_REALM is "%s". '
+                . 'Give the bare user name, or make both realms match exactly.',
+                $tail,
+                $realm,
+            ));
+        }
+
+        return $username . '@' . $realm;
     }
 
     /**

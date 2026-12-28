@@ -210,7 +210,7 @@ class LpxSastRemediationTest extends TestCase
     {
         $calls = [];
         $responder = fn (string $m, string $p) => $m === 'GET'
-            ? ['data' => ['scsi0' => 'local-lvm:vm-100-disk-0', 'net0' => 'virtio,bridge=vmbr7']]
+            ? ['data' => ['scsi0' => 'local-lvm:vm-100-disk-0', 'net0' => 'virtio,bridge=vmbr7', 'digest' => str_repeat('d1', 20)]]
             : ['data' => null];
 
         $result = (new ProxmoxNode($this->access($calls, $responder)))->attachDisk('pve1', 100, [
@@ -220,7 +220,10 @@ class LpxSastRemediationTest extends TestCase
         $this->assertTrue($result['success']);
         $post = array_values(array_filter($calls, fn ($c) => $c['method'] === 'POST'))[0];
         $this->assertSame('nodes/pve1/qemu/100/config', $post['path']);
-        $this->assertSame(['scsi1' => 'local-lvm:10,format=raw,cache=none,iothread=1'], $post['data']);
+        $this->assertSame(
+            ['scsi1' => 'local-lvm:10,format=raw,cache=none,iothread=1', 'digest' => str_repeat('d1', 20)],
+            $post['data'],
+        );
     }
 
     #[Test]
@@ -231,7 +234,7 @@ class LpxSastRemediationTest extends TestCase
             public function error($message, array $context = []) {}
         });
         $calls = [];
-        $responder = fn (string $m, string $p) => $m === 'GET' ? ['data' => ['scsi0' => 'x']] : ['data' => null];
+        $responder = fn (string $m, string $p) => $m === 'GET' ? ['data' => ['scsi0' => 'x', 'digest' => str_repeat('d1', 20)]] : ['data' => null];
 
         $result = (new ProxmoxNode($this->access($calls, $responder)))->attachDisk('pve1', 100, [
             'storage' => 'local-lvm', 'size' => '10G', 'cache' => 'none,net0=virtio,bridge=vmbr9',

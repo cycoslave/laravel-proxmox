@@ -273,7 +273,7 @@ class LpxSast006007FollowupTest extends TestCase
 
         $this->assertTrue($result['success']);
         $this->assertSame('DELETE', $calls[0]['method']);
-        $this->assertSame('nodes/pve1/ceph/pools/rbd-pool', $calls[0]['path']);
+        $this->assertSame('nodes/pve1/ceph/pool/rbd-pool', $calls[0]['path']);
     }
 
     #[Test]

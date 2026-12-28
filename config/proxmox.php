@@ -15,8 +15,8 @@ return [
     |
     |   PROXMOX_HOST=proxmox.example.com
     |   PROXMOX_PORT=8006
-    |   PROXMOX_USER=root@pam
-    |   PROXMOX_REALM=pam
+    |   PROXMOX_USER=root               # user name only, WITHOUT "@realm"
+    |   PROXMOX_REALM=pam               # login userid = PROXMOX_USER@PROXMOX_REALM
     |
     |   # Use either password OR token — token takes precedence if both are set.
     |   PROXMOX_PASSWORD=null

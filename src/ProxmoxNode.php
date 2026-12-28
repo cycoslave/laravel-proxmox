@@ -3,6 +3,10 @@
 namespace Cycoslave\Proxmox;
 
 use Exception;
+use InvalidArgumentException;
+use Cycoslave\Proxmox\Exceptions\ApiException;
+use Cycoslave\Proxmox\Exceptions\AuthenticationException;
+use Cycoslave\Proxmox\Exceptions\ConnectionException;
 use Cycoslave\Proxmox\Exceptions\ProxmoxException;
 use Cycoslave\Proxmox\Exceptions\TaskTimeoutException;
 use Cycoslave\Proxmox\Support\ResponseHelper;
@@ -21,6 +25,12 @@ class ProxmoxNode
 
     /** F-08: seconds a graceful status/shutdown may take before falling back to status/stop. */
     protected int $guestShutdownTimeout = 60;
+
+    /**
+     * F-05: whether a guest whose graceful shutdown provably failed (failed task or timeout, and
+     * still 'running' on a fresh read) may be hard-stopped. An unknown state never escalates.
+     */
+    protected bool $guestHardStopFallback = true;
 
     /** F-08: seconds to wait for a stop / start task. */
     protected int $guestTaskTimeout = 60;
@@ -199,15 +209,15 @@ class ProxmoxNode
     }
 
     /**
-     * get all set ceph flags
-     * GET /api2/json/nodes/{node}/ceph/flags
-     * @param string $node The cluster node name.
+     * Get the cluster-wide status of all Ceph flags.
+     * GET /api2/json/cluster/ceph/flags
+     * @param string $node Retained for compatibility; the API no longer takes a node.
      * @throws Exception
      */
     public function cephFlags(string $node): array
     {
         $this->validateSegment($node, 'node');
-        $response = $this->client->get("nodes/$node/ceph/flags");
+        $response = $this->client->get('cluster/ceph/flags');
 
         if (!isset($response['data'])) {
             return ResponseHelper::generate(false, 'get all set ceph flags fail!');
@@ -218,10 +228,10 @@ class ProxmoxNode
 
     /**
      * Set a ceph flag
-     * POST /api2/json/nodes/{node}/ceph/flags/{flag}
-     * @param string $node The cluster node name.
-     * @param enum $flag The ceph flag to set/unset
-     * @param array $data
+     * PUT /api2/json/cluster/ceph/flags/{flag}
+     * @param string $node Retained for compatibility; the API no longer takes a node.
+     * @param string $flag The Ceph flag to set.
+     * @param array $data Retained for compatibility; this operation always sets the flag.
      * @return array
      * @throws Exception
      */
@@ -229,7 +239,7 @@ class ProxmoxNode
     {
         $this->validateSegment($node, 'node');
         $this->validateSegment((string) $flag, 'flag');
-        $response = $this->client->post("nodes/$node/ceph/flags/$flag", $data);
+        $response = $this->client->put("cluster/ceph/flags/$flag", ['value' => true]);
 
         if (!ResponseHelper::hasData($response)) {
             return ResponseHelper::generate(false, 'Set a ceph flag fail!');
@@ -240,16 +250,16 @@ class ProxmoxNode
 
     /**
      * Unset a ceph flag
-     * DELETE /api2/json/nodes/{node}/ceph/flags/{flag}
-     * @param string $node The cluster node name.
-     * @param enum $flag The ceph flag to set/unset
+     * PUT /api2/json/cluster/ceph/flags/{flag}
+     * @param string $node Retained for compatibility; the API no longer takes a node.
+     * @param string $flag The Ceph flag to clear.
      * @throws Exception
      */
     public function unsetCephFlags(string $node, $flag): array
     {
         $this->validateSegment($node, 'node');
         $this->validateSegment((string) $flag, 'flag');
-        $response = $this->client->delete("nodes/$node/ceph/flags/$flag");
+        $response = $this->client->put("cluster/ceph/flags/$flag", ['value' => false]);
 
         if (!ResponseHelper::hasData($response)) {
             return ResponseHelper::generate(false, 'Unset ceph flag fail!');
@@ -260,16 +270,22 @@ class ProxmoxNode
 
     /**
      * Create Ceph Manager
-     * POST /api2/json/nodes/{node}/ceph/mgr
+     * POST /api2/json/nodes/{node}/ceph/mgr/{id}
      * @param string $node The cluster node name.
-     * @param array $data
+     * @param array $data Optional manager `id`; defaults to the node name.
      * @return array
      * @throws Exception
      */
     public function createCephMgr(string $node, array $data): array
     {
         $this->validateSegment($node, 'node');
-        $response = $this->client->post("nodes/$node/ceph/mgr", $data);
+        $id = $data['id'] ?? $node;
+        if (!is_string($id)) {
+            throw new InvalidArgumentException('Ceph manager id must be a string.');
+        }
+        $this->validateSegment($id, 'id');
+        unset($data['id']);
+        $response = $this->client->post("nodes/$node/ceph/mgr/$id", $data);
 
         if (!ResponseHelper::hasData($response)) {
             return ResponseHelper::generate(false, 'Create Ceph Manager fail!');
@@ -317,17 +333,23 @@ class ProxmoxNode
     }
 
     /**
-     * Create Ceph Monitor and Manager
-     * POST /api2/json/nodes/{node}/ceph/mon
+     * Create a Ceph Monitor.
+     * POST /api2/json/nodes/{node}/ceph/mon/{monid}
      * @param string $node The cluster node name.
-     * @param array $data
+     * @param array $data Options including optional `monid` (defaults to the node name).
      * @return array
      * @throws Exception
      */
     public function createCephMon(string $node, array $data): array
     {
         $this->validateSegment($node, 'node');
-        $response = $this->client->post("nodes/$node/ceph/mon", $data);
+        $monid = $data['monid'] ?? $node;
+        if (!is_string($monid)) {
+            throw new InvalidArgumentException('Ceph monitor id must be a string.');
+        }
+        $this->validateSegment($monid, 'monid');
+        unset($data['monid']);
+        $response = $this->client->post("nodes/$node/ceph/mon/$monid", $data);
 
         if (!ResponseHelper::hasData($response)) {
             return ResponseHelper::generate(false, 'Create Ceph Monitor and Manager fail!');
@@ -460,14 +482,14 @@ class ProxmoxNode
 
     /**
      * List all pools.
-     * GET /api2/json/nodes/{node}/ceph/pools
+     * GET /api2/json/nodes/{node}/ceph/pool
      * @param string $node The cluster node name.
      * @throws Exception
      */
     public function getCephPools(string $node): array
     {
         $this->validateSegment($node, 'node');
-        $response = $this->client->get("nodes/$node/ceph/pools");
+        $response = $this->client->get("nodes/$node/ceph/pool");
 
         if (!isset($response['data'])) {
             return ResponseHelper::generate(false, 'List all pools!');
@@ -478,7 +500,7 @@ class ProxmoxNode
 
     /**
      * Create POOL
-     * POST /api2/json/nodes/{node}/ceph/pools
+     * POST /api2/json/nodes/{node}/ceph/pool
      * @param string $node The cluster node name.
      * @param array $data
      * @return array
@@ -487,7 +509,7 @@ class ProxmoxNode
     public function createCephPool(string $node, array $data): array
     {
         $this->validateSegment($node, 'node');
-        $response = $this->client->post("nodes/$node/ceph/pools", $data);
+        $response = $this->client->post("nodes/$node/ceph/pool", $data);
 
         if (!ResponseHelper::hasData($response)) {
             return ResponseHelper::generate(false, 'Create POOL fail!');
@@ -498,7 +520,7 @@ class ProxmoxNode
 
     /**
      * Destroy POOL
-     * DELETE /api2/json/nodes/{node}/ceph/pools/{name}
+     * DELETE /api2/json/nodes/{node}/ceph/pool/{name}
      *
      * LPX-SAST-006: `$name` is now a required parameter (BREAKING; the
      * previous signature called DELETE nodes/{node}/ceph/pools, which is
@@ -513,7 +535,7 @@ class ProxmoxNode
     {
         $this->validateSegment($node, 'node');
         $this->validateSegment($name, 'name');
-        $response = $this->client->delete("nodes/$node/ceph/pools/$name");
+        $response = $this->client->delete("nodes/$node/ceph/pool/$name");
 
         if (!ResponseHelper::hasData($response)) {
             return ResponseHelper::generate(false, 'Destroy POOL fail!');
@@ -524,14 +546,14 @@ class ProxmoxNode
 
     /**
      * Get Ceph configuration.
-     * GET /api2/json/nodes/{node}/ceph/config
+     * GET /api2/json/nodes/{node}/ceph/cfg/raw
      * @param string $node The cluster node name.
      * @throws Exception
      */
     public function cephConfig(string $node): array
     {
         $this->validateSegment($node, 'node');
-        $response = $this->client->get("nodes/$node/ceph/config");
+        $response = $this->client->get("nodes/$node/ceph/cfg/raw");
 
         if (!isset($response['data'])) {
             return ResponseHelper::generate(false, 'Get Ceph configuration fail!');
@@ -560,14 +582,14 @@ class ProxmoxNode
 
     /**
      * List local disks.
-     * GET /api2/json/nodes/{node}/ceph/disks
+     * GET /api2/json/nodes/{node}/disks/list
      * @param string $node The cluster node name.
      * @throws Exception
      */
     public function cephDisks(string $node): array
     {
         $this->validateSegment($node, 'node');
-        $response = $this->client->get("nodes/$node/ceph/disks");
+        $response = $this->client->get("nodes/$node/disks/list");
 
         if (!isset($response['data'])) {
             return ResponseHelper::generate(false, 'List local disks fail!');
@@ -715,16 +737,17 @@ class ProxmoxNode
 
     /**
      * Initialize Disk with GPT
-     * POST /api2/json/nodes/{node}/disks
+     * POST /api2/json/nodes/{node}/disks/initgpt
+     * LPX-QA1-004: was posted to nodes/{node}/disks, a GET-only directory index.
      * @param string $node The cluster node name.
-     * @param array $data
+     * @param array $data Must carry 'disk' (e.g. ['disk' => '/dev/sdb']); optional 'uuid'.
      * @return array
      * @throws Exception
      */
     public function disk(string $node, array $data): array
     {
         $this->validateSegment($node, 'node');
-        $response = $this->client->post("nodes/$node/disks", $data);
+        $response = $this->client->post("nodes/$node/disks/initgpt", $data);
 
         if (!ResponseHelper::hasData($response)) {
             return ResponseHelper::generate(false, 'Initialize Disk with GPT fail!');
@@ -3038,16 +3061,17 @@ class ProxmoxNode
 
     /**
      * Execute Qemu Guest Agent commands.
-     * POST /api2/json/nodes/{node}/qemu/{vmid}/status/agent
+     * POST /api2/json/nodes/{node}/qemu/{vmid}/agent
+     * LPX-QA1-003: was posted to the non-existent .../status/agent route.
      * @param string $node The cluster node name.
      * @param integer $vmid The (unique) ID of the VM.
-     * @param array $data
+     * @param array $data Must carry the guest agent 'command' (e.g. ['command' => 'ping']).
      * @throws Exception
      */
     public function qemuAgent(string $node, int $vmid, array $data): array
     {
         $this->validateSegment($node, 'node');
-        $response = $this->client->post("nodes/$node/qemu/$vmid/status/agent", $data);
+        $response = $this->client->post("nodes/$node/qemu/$vmid/agent", $data);
 
         if (!ResponseHelper::hasData($response)) {
             return ResponseHelper::generate(false, 'Execute Qemu Guest Agent commands fail!');
@@ -3558,15 +3582,16 @@ class ProxmoxNode
     }
 
     /**
-     * Scan remote GlusterFS server.
+     * Scan remote GlusterFS server (PVE 8 and older).
      * GET /api2/json/nodes/{node}/scan/glusterfs
      * @param string $node The cluster node name.
+     * @param string $server The GlusterFS server.
      * @throws Exception
      */
-    public function scanGlusterfs(string $node): array
+    public function scanGlusterfs(string $node, string $server): array
     {
         $this->validateSegment($node, 'node');
-        $response = $this->client->get("nodes/$node/scan/glusterfs");
+        $response = $this->client->get("nodes/$node/scan/glusterfs", ['server' => $server]);
 
         if (!isset($response['data'])) {
             return ResponseHelper::generate(false, 'Scan remote GlusterFS server fail!');
@@ -3631,14 +3656,14 @@ class ProxmoxNode
 
     /**
      * List local USB devices.
-     * GET /api2/json/nodes/{node}/scan/usb
+     * GET /api2/json/nodes/{node}/hardware/usb
      * @param string $node The cluster node name.
      * @throws Exception
      */
     public function scanUsb(string $node): array
     {
         $this->validateSegment($node, 'node');
-        $response = $this->client->get("nodes/$node/scan/usb");
+        $response = $this->client->get("nodes/$node/hardware/usb");
 
         if (!isset($response['data'])) {
             return ResponseHelper::generate(false, 'List local USB devices fail!');
@@ -3961,15 +3986,20 @@ class ProxmoxNode
 
     /**
      * Read storage RRD statistics (returns PNG)
-     * GET /api2/json/nodes/{node}/storage/rrd
+     * GET /api2/json/nodes/{node}/storage/{storage}/rrd
+     * LPX-QA1-002: the {storage} segment was missing, so the request hit
+     * nodes/{node}/storage/rrd (a storage literally named "rrd").
      * @param string $node The cluster node name.
+     * @param string $storage The storage identifier.
+     * @param array $params Query parameters, e.g. ['ds' => 'total,used', 'timeframe' => 'hour', 'cf' => 'AVERAGE'].
      * @return array
      * @throws Exception
      */
-    public function storageRRD(string $node): array
+    public function storageRRD(string $node, string $storage, array $params = []): array
     {
         $this->validateSegment($node, 'node');
-        $response = $this->client->get("/nodes/$node/storage/rrd");
+        $this->validateSegment($storage, 'storage');
+        $response = $this->client->get("nodes/$node/storage/$storage/rrd", $params);
 
         if (!isset($response['data'])) {
             return ResponseHelper::generate(false, 'Read storage RRD statistics fail!');
@@ -3980,15 +4010,19 @@ class ProxmoxNode
 
     /**
      * Read storage RRD statistics.
-     * GET /api2/json/nodes/{node}/storage/rrddata
+     * GET /api2/json/nodes/{node}/storage/{storage}/rrddata
+     * LPX-QA1-002: the {storage} segment was missing.
      * @param string $node The cluster node name.
-     * @return mixed
+     * @param string $storage The storage identifier.
+     * @param array $params Query parameters, e.g. ['timeframe' => 'hour', 'cf' => 'AVERAGE'].
+     * @return array
      * @throws Exception
      */
-    public function storageRRDdata(string $node): array
+    public function storageRRDdata(string $node, string $storage, array $params = []): array
     {
         $this->validateSegment($node, 'node');
-        $response = $this->client->get("nodes/$node/storage/rrddata");
+        $this->validateSegment($storage, 'storage');
+        $response = $this->client->get("nodes/$node/storage/$storage/rrddata", $params);
 
         if (!isset($response['data'])) {
             return ResponseHelper::generate(false, 'Read storage RRD statistics fail!');
@@ -3999,15 +4033,17 @@ class ProxmoxNode
 
     /**
      * Read storage status.
-     * GET /api2/json/nodes/{node}/storage/status
+     * GET /api2/json/nodes/{node}/storage/{storage}/status
+     * LPX-QA1-002: the {storage} segment was documented but not accepted.
      * @param string $node The cluster node name.
      * @param string $storage The storage identifier.
      * @throws Exception
      */
-    public function storageStatus(string $node): array
+    public function storageStatus(string $node, string $storage): array
     {
         $this->validateSegment($node, 'node');
-        $response = $this->client->get("nodes/$node/storage/status");
+        $this->validateSegment($storage, 'storage');
+        $response = $this->client->get("nodes/$node/storage/$storage/status");
 
         if (!isset($response['data'])) {
             return ResponseHelper::generate(false, 'Read storage status fail!');
@@ -4738,19 +4774,61 @@ class ProxmoxNode
      * $guestShutdownTimeout) first and only falls back to the hard status/stop if that fails or
      * times out. Returns 'shutdown' or 'stop' for the method that finally worked.
      *
-     * @throws ProxmoxException If even the hard stop fails or does not finish in time.
+     * F-05 (CWE-754): only a *known* graceful-shutdown failure may escalate to a hard stop: the
+     * shutdown task finished with a failed exit status, or the guest did not stop within the
+     * bound — and a fresh status read then still shows the guest 'running'. A rejected shutdown
+     * request (permission, lock, API or transport error) or a lost observation (task or status
+     * polling failed) leaves the guest state unknown, so it is reported and never answered with a
+     * power-off. A guest found 'stopped' on that re-read counts as a graceful shutdown. Set
+     * $guestHardStopFallback to false to never hard-stop at all.
+     *
+     * @throws ProxmoxException If the state is unknown, the hard stop is disabled, or even the
+     *                          hard stop fails or does not finish in time.
      */
     private function stopGuestBounded(string $node, int $vmid): string
     {
+        $response = $this->client->post(
+            "nodes/{$node}/qemu/{$vmid}/status/shutdown",
+            ['timeout' => $this->guestShutdownTimeout]
+        );
+
         try {
-            $response = $this->client->post(
-                "nodes/{$node}/qemu/{$vmid}/status/shutdown",
-                ['timeout' => $this->guestShutdownTimeout]
-            );
             $this->awaitGuestTask($node, $vmid, $response['data'] ?? null, $this->guestShutdownTimeout + 10, 'stopped');
             return 'shutdown';
-        } catch (Exception) {
-            // Graceful shutdown refused / failed / timed out (no ACPI, no agent, hung guest): hard stop.
+        } catch (ApiException | ConnectionException | AuthenticationException $e) {
+            throw new ProxmoxException(
+                "Graceful shutdown of VM {$vmid} could not be observed; its state is unknown, so no hard stop was sent.",
+                previous: $e,
+            );
+        } catch (ProxmoxException $e) {
+            // TaskTimeoutException, or the shutdown task's own failed exit status.
+            $gracefulFailure = $e;
+        }
+
+        try {
+            $current = $this->client->get("nodes/{$node}/qemu/{$vmid}/status/current");
+        } catch (ProxmoxException $e) {
+            throw new ProxmoxException(
+                "Graceful shutdown of VM {$vmid} failed and its current state could not be read; no hard stop was sent.",
+                previous: $e,
+            );
+        }
+
+        $status = $current['data']['status'] ?? null;
+        if ($status === 'stopped') {
+            return 'shutdown';
+        }
+        if ($status !== 'running') {
+            throw new ProxmoxException(
+                "Graceful shutdown of VM {$vmid} failed and its state is unknown; no hard stop was sent.",
+                previous: $gracefulFailure,
+            );
+        }
+        if (!$this->guestHardStopFallback) {
+            throw new ProxmoxException(
+                "Graceful shutdown of VM {$vmid} failed and the hard-stop fallback is disabled.",
+                previous: $gracefulFailure,
+            );
         }
 
         $response = $this->client->post("nodes/{$node}/qemu/{$vmid}/status/stop");
@@ -4778,7 +4856,7 @@ class ProxmoxNode
         $deadline = $this->monotonicSeconds() + $this->guestAgentTimeout;
         while (true) {
             try {
-                return $this->client->get("nodes/{$node}/qemu/{$vmid}/agent/ping");
+                return $this->client->post("nodes/{$node}/qemu/{$vmid}/agent/ping");
             } catch (Exception $e) {
                 $remaining = $deadline - $this->monotonicSeconds();
                 if ($remaining <= 0) {
@@ -4825,7 +4903,7 @@ class ProxmoxNode
             try {
                 $agentStatus = $isRunning
                     ? $this->pingGuestAgentBounded($node, $vmid)
-                    : $this->client->get("nodes/{$node}/qemu/{$vmid}/agent/ping");
+                    : $this->client->post("nodes/{$node}/qemu/{$vmid}/agent/ping");
                 $agentRunning = true;
             } catch (Exception $e) {
                 $agentRunning = false;
@@ -4864,7 +4942,7 @@ class ProxmoxNode
 
             // Try to ping agent
             try {
-                $ping = $this->client->get("nodes/{$node}/qemu/{$vmid}/agent/ping");
+                $this->client->post("nodes/{$node}/qemu/{$vmid}/agent/ping");
                 $agentResponding = true;
             } catch (Exception $e) {
                 $agentResponding = false;
@@ -4971,7 +5049,7 @@ class ProxmoxNode
 
             // Try to ping the agent
             try {
-                $ping = $this->client->get("nodes/{$node}/qemu/{$vmid}/agent/ping");
+                $this->client->post("nodes/{$node}/qemu/{$vmid}/agent/ping");
                 $agentRunning = true;
             } catch (Exception $e) {
                 $agentRunning = false;
@@ -4990,43 +5068,45 @@ class ProxmoxNode
     }
 
     /**
-     * Configure network settings for a VM
+     * Configure network settings for a VM (cloud-init `ipconfig0`).
+     *
+     * $networkParams: 'ip' and 'gateway' (required, same address family),
+     * 'subnet_mask' (prefix length; default 24 for IPv4, 64 for IPv6),
+     * optional 'nameserver' and 'searchdomain'.
+     *
+     * LPX-QA1-005: an IPv6 address is emitted as `ip6=…,gw6=…` (PVE's `ip=`
+     * only takes IPv4/dhcp). LPX-QA1-006: missing or malformed input throws
+     * \InvalidArgumentException before any request, unwrapped, instead of
+     * an "Undefined array key" warning followed by a generic \Exception.
+     *
+     * @throws \InvalidArgumentException on invalid input
+     * @throws Exception when the Proxmox request fails
      */
     public function configureNetwork(string $node, int $vmid, array $networkParams): array
     {
         $this->validateSegment($node, 'node');
+
+        // F-04: ',' / '=' / CR / LF in any interpolated value would inject
+        // extra ipconfig0 properties (enforced by ipconfigValue()).
+        $netConfig = [
+            'ipconfig0' => $this->ipconfigValue(
+                $networkParams['ip'] ?? null,
+                $networkParams['gateway'] ?? null,
+                $networkParams['subnet_mask'] ?? null,
+                'subnet_mask',
+            ),
+        ];
+
+        // Add optional network parameters (separate API parameters, not
+        // part of the property string). LPX-QA2-008: each entry must be an
+        // IP address (nameserver) or a DNS name (searchdomain).
+        foreach (['nameserver', 'searchdomain'] as $optKey) {
+            if (isset($networkParams[$optKey])) {
+                $netConfig[$optKey] = $this->dnsOptionValue($networkParams[$optKey], $optKey);
+            }
+        }
+
         try {
-            // Validate IP format
-            if (!filter_var($networkParams['ip'], FILTER_VALIDATE_IP)) {
-                throw new Exception('Invalid IP address format');
-            }
-            if (!filter_var($networkParams['gateway'], FILTER_VALIDATE_IP)) {
-                throw new Exception('Invalid gateway IP format');
-            }
-
-            // Format the network configuration
-            // F-04: ',' / '=' / CR / LF in any interpolated value would inject
-            // extra ipconfig0 properties.
-            $netConfig = [
-                'ipconfig0' => sprintf(
-                    'ip=%s/%s,gw=%s',
-                    $this->cloudInitValue($networkParams['ip'], 'ip'),
-                    $this->cloudInitValue($networkParams['subnet_mask'] ?? '24', 'subnet_mask'),
-                    $this->cloudInitValue($networkParams['gateway'], 'gateway')
-                )
-            ];
-
-            // Add optional network parameters (separate API parameters, not
-            // part of the property string: only control characters are refused).
-            foreach (['nameserver', 'searchdomain'] as $optKey) {
-                if (isset($networkParams[$optKey])) {
-                    if (! is_string($networkParams[$optKey]) || preg_match('/[\x00-\x08\x0A-\x1F\x7F]/', $networkParams[$optKey])) {
-                        throw new \InvalidArgumentException("Invalid cloud-init value for [{$optKey}].");
-                    }
-                    $netConfig[$optKey] = $networkParams[$optKey];
-                }
-            }
-
             // Apply network configuration
             $result = $this->client->post("nodes/{$node}/qemu/{$vmid}/config", $netConfig);
 
@@ -5039,6 +5119,84 @@ class ProxmoxNode
         } catch (Exception $e) {
             throw new Exception($this->safeErrorMessage($e, 'Failed to configure network'), previous: $e);
         }
+    }
+
+    /**
+     * Build a validated cloud-init `ipconfig[n]` value for a static address.
+     *
+     * LPX-QA1-005/006: both addresses are required, must be IP literals of
+     * the same family, and select the PVE keys: `ip=…/…,gw=…` for IPv4,
+     * `ip6=…/…,gw6=…` for IPv6. The prefix defaults to 24 (IPv4) or 64
+     * (IPv6) and goes through cloudInitValue() (F-04 delimiter guard).
+     *
+     * @throws \InvalidArgumentException
+     */
+    private function ipconfigValue(mixed $ip, mixed $gateway, mixed $prefix, string $prefixName): string
+    {
+        foreach (['ip' => $ip, 'gateway' => $gateway] as $name => $value) {
+            if ($value === null || $value === '') {
+                throw new \InvalidArgumentException("Network parameter [{$name}] is required.");
+            }
+            if (! is_string($value) || filter_var($value, FILTER_VALIDATE_IP) === false) {
+                throw new \InvalidArgumentException("Network parameter [{$name}] must be a valid IP address.");
+            }
+        }
+
+        $ipIs6 = filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
+        $gwIs6 = filter_var($gateway, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
+        if ($ipIs6 !== $gwIs6) {
+            throw new \InvalidArgumentException('Network parameters [ip] and [gateway] must be the same address family.');
+        }
+
+        // LPX-QA2-008 (CWE-20): the prefix must be a CIDR prefix length for
+        // the address family (1-32 for IPv4, 1-128 for IPv6). cloudInitValue()
+        // only blocked delimiters, so '24 ip6 auto' or 'dhcp' passed through.
+        $prefix = $this->cloudInitValue($prefix ?? ($ipIs6 ? '64' : '24'), $prefixName);
+        if (preg_match('/\A[1-9][0-9]{0,2}\z/', $prefix) !== 1 || (int) $prefix > ($ipIs6 ? 128 : 32)) {
+            throw new \InvalidArgumentException("Invalid cloud-init value for [{$prefixName}].");
+        }
+
+        return sprintf(
+            $ipIs6 ? 'ip6=%s/%s,gw6=%s' : 'ip=%s/%s,gw=%s',
+            $this->cloudInitValue($ip, 'ip'),
+            $prefix,
+            $this->cloudInitValue($gateway, 'gateway'),
+        );
+    }
+
+    /**
+     * LPX-QA2-008 (CWE-20): validate the cloud-init `nameserver` (IP
+     * addresses) and `searchdomain` (DNS names) options. Several entries may
+     * be separated by spaces, ',' or ';'. Anything else, e.g.
+     * '1.1.1.1,searchdomain=evil.test', is rejected before it reaches PVE.
+     *
+     * @throws \InvalidArgumentException
+     */
+    private function dnsOptionValue(mixed $value, string $name): string
+    {
+        $valid = is_string($value) && $value !== '' && ! preg_match('/[\x00-\x08\x0A-\x1F\x7F]/', $value);
+
+        if ($valid) {
+            $entries = preg_split('/[\s,;]+/', trim($value), -1, PREG_SPLIT_NO_EMPTY);
+            $valid   = $entries !== [] && $entries !== false;
+
+            foreach ($entries ?: [] as $entry) {
+                $ok = $name === 'nameserver'
+                    ? filter_var($entry, FILTER_VALIDATE_IP) !== false
+                    : strlen($entry) <= 253
+                        && preg_match('/\A(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.?\z/', $entry) === 1;
+                if (! $ok) {
+                    $valid = false;
+                    break;
+                }
+            }
+        }
+
+        if (! $valid) {
+            throw new \InvalidArgumentException("Invalid cloud-init value for [{$name}].");
+        }
+
+        return $value;
     }
 
     /**
@@ -5161,12 +5319,27 @@ class ProxmoxNode
             $size = $this->diskSizeGiB($params['size'], 'size');
 
             // Get current VM configuration
-            $config = $this->client->get("nodes/{$node}/qemu/{$vmid}/config");
+            // F-03 (CWE-367): the scsiN slot is chosen from this snapshot and
+            // the write carries its digest so PVE rejects it if the config
+            // changed in between. Without a well-formed config *and* digest
+            // neither the free slot nor the guard is known, so nothing is
+            // written (a null/garbled config used to select scsi0 and POST
+            // unguarded). A digest conflict is reported as a failure; a
+            // retry must call attachDisk() again, which re-reads the config.
+            $config  = $this->client->get("nodes/{$node}/qemu/{$vmid}/config");
+            $current = $config['data'] ?? null;
+            $digest  = is_array($current) ? ($current['digest'] ?? null) : null;
+            if (!is_string($digest) || preg_match('/\A[0-9a-f]{40,64}\z/i', $digest) !== 1) {
+                return ResponseHelper::generate(
+                    false,
+                    'Failed to attach disk: the VM configuration or its digest could not be read; nothing was written.'
+                );
+            }
 
             // Find next available SCSI disk ID
             $nextId = 0;
-            foreach ($config['data'] as $key => $value) {
-                if (preg_match('/^scsi(\d+)$/', $key, $matches)) {
+            foreach ($current as $key => $value) {
+                if (preg_match('/^scsi(\d+)$/', (string) $key, $matches)) {
                     $nextId = max($nextId, (int)$matches[1] + 1);
                 }
             }
@@ -5207,7 +5380,13 @@ class ProxmoxNode
             }
 
             // Apply configuration
-            $result = $this->client->post("nodes/{$node}/qemu/{$vmid}/config", $diskParams);
+            // LPX-QA2-005 / F-03 (CWE-367): send the snapshot's digest (validated
+            // above) so Proxmox rejects the write if the config changed in
+            // between (a concurrent attach would otherwise target, and report,
+            // the same scsiN slot).
+            $post           = $diskParams;
+            $post['digest'] = $digest;
+            $result = $this->client->post("nodes/{$node}/qemu/{$vmid}/config", $post);
 
             if (!ResponseHelper::hasData($result)) {
                 return ResponseHelper::generate(false, "Failed to attach disk: No response data received");
@@ -5583,6 +5762,20 @@ class ProxmoxNode
         ?string $sshKey = null
     ): array
     {
+        // F-02 (CWE-235): $sshKey is the only key source. A 'sshkeys' entry in
+        // $params used to override it in the create request while the result
+        // still reported $sshKey (or the generated key), so the caller could
+        // be told about a key PVE never received. Reject it before any key is
+        // generated or PVE is contacted; createVM() stays the generic API.
+        foreach (array_keys($params) as $param) {
+            if (strcasecmp((string) $param, 'sshkeys') === 0) {
+                throw new \InvalidArgumentException(
+                    "createUbuntuVMWithSSH(): pass the SSH key as \$sshKey, not as \$params['sshkeys'] "
+                    . '(use createVM() for an unrestricted VM configuration).'
+                );
+            }
+        }
+
         // Generate new SSH key if none provided
         if ($sshKey !== null) {
             // F-04: fail before anything is generated/sent when a supplied key is malformed.
@@ -5664,13 +5857,12 @@ class ProxmoxNode
         $this->validateSegment($node, 'node');
 
         // F-04: reject ',' / '=' / CR / LF so no extra ipconfig0 property can be injected.
+        // LPX-QA1-005: an IPv6 literal goes in PVE's ip6=/gw6= keys (ip= is IPv4 only).
+        // LPX-QA2-008: same validation as configureNetwork(): ip and gateway
+        // must be IP literals of one family (no ip6=…,gw6=<IPv4>), and the
+        // netmask a prefix length for that family.
         $params = [
-            "ipconfig0" => sprintf(
-                'ip=%s/%s,gw=%s',
-                $this->cloudInitValue($ip, 'ip'),
-                $this->cloudInitValue($netmask, 'netmask'),
-                $this->cloudInitValue($gateway, 'gateway')
-            )
+            "ipconfig0" => $this->ipconfigValue($ip, $gateway, $netmask, 'netmask'),
         ];
 
         $response = $this->client->put("nodes/{$node}/qemu/{$vmid}/config", $params);
@@ -5714,20 +5906,60 @@ class ProxmoxNode
     }
 
     /**
+     * Legacy disk-resize helper.
+     *
+     * F-04 (CWE-670): this used to POST $params to /config — a general
+     * configuration mutation — instead of resizing. It now delegates to
+     * qemuResize() (PUT /resize) and accepts only the resize fields PVE
+     * defines (disk, size, digest, skiplock); any other key is rejected
+     * before a request is sent, so no config change can ride along. The
+     * legacy envelope (message and node/vmid data) is preserved.
+     *
+     * @param array{disk: string, size: string|int, digest?: string, skiplock?: bool|int} $params
+     * @throws \InvalidArgumentException  For unsupported keys or a malformed disk/size
      * @throws Exception
      */
     public function resizeVm(string $node, int $vmid, $params)
     {
-        // Disk resize parameters
-        $resizeParams = [
-            'disk' => 'scsi0', // Disk you want to resize (e.g., scsi0, virtio0)
-            'size' => '+10G',  // Size to add (e.g., +10G for 10GB)
-        ];
         $this->validateSegment($node, 'node');
-        $response = $this->client->post("nodes/{$node}/qemu/{$vmid}/config", $params);
 
-        // LPX-SAST-001: predicate was inverted by LPX-004 (success reported as failure).
-        if (!ResponseHelper::hasData($response)) {
+        if (!is_array($params)) {
+            throw new \InvalidArgumentException('resizeVm(): $params must be an array with disk and size.');
+        }
+
+        $unsupported = array_diff(array_map('strval', array_keys($params)), ['disk', 'size', 'digest', 'skiplock']);
+        if ($unsupported !== []) {
+            throw new \InvalidArgumentException(
+                'resizeVm() only accepts disk, size, digest and skiplock; use updateVmConfig() for configuration changes.'
+            );
+        }
+
+        if (!isset($params['disk'], $params['size']) || !is_string($params['disk'])) {
+            throw new \InvalidArgumentException('resizeVm(): disk and size are required.');
+        }
+
+        $resizeParams = ['disk' => $this->diskSlot($params['disk'], 'disk')];
+
+        $size = is_int($params['size']) ? (string) $params['size'] : $params['size'];
+        if (!is_string($size) || preg_match('/\A\+?[0-9]+(?:\.[0-9]+)?[KMGT]?\z/', $size) !== 1) {
+            throw new \InvalidArgumentException('resizeVm(): size must look like "+10G", "20G" or "+512M".');
+        }
+        $resizeParams['size'] = $size;
+
+        if (isset($params['digest'])) {
+            if (!is_string($params['digest']) || preg_match('/\A[0-9a-f]{40,64}\z/i', $params['digest']) !== 1) {
+                throw new \InvalidArgumentException('resizeVm(): digest must be the 40-64 character hex config digest.');
+            }
+            $resizeParams['digest'] = $params['digest'];
+        }
+
+        if (isset($params['skiplock'])) {
+            $resizeParams['skiplock'] = $params['skiplock'] ? 1 : 0;
+        }
+
+        $response = $this->qemuResize($node, $vmid, $resizeParams);
+
+        if (!($response['success'] ?? false)) {
             return ResponseHelper::generate(false, 'Config update failed!');
         }
         $successResponse = [
@@ -5854,17 +6086,54 @@ class ProxmoxNode
      * @param array $vmids Array of VM IDs
      * @param bool $force Force delete even if running
      * @param bool $purge Remove VM disks
-     * @return array
+     * @return array{success: array<int, array>, errors: array<int, string>}
+     *         'success' holds the envelope of each accepted deletion (inner success === true);
+     *         'errors' holds a message per VM that threw, returned a failure or returned a malformed envelope.
      */
     public function deleteMultipleVMs(string $node, array $vmids, bool $force = false, bool $purge = true): array
     {
+        $this->validateSegment($node, 'node');
+
+        // LPX-QA2-004 (CWE-704/CWE-754): validate the whole batch before the
+        // first (irreversible) delete. Without strict_types an int parameter
+        // accepted '1e2' as 100, ' 101' as 101 and true as 1, and an id that
+        // could not be coerced raised a TypeError after earlier VMs were
+        // already destroyed, so the caller never got a result map.
+        $validated = [];
+        foreach ($vmids as $vmid) {
+            if (is_string($vmid) && preg_match('/\A[1-9][0-9]{0,8}\z/', $vmid) === 1) {
+                $vmid = (int) $vmid;
+            }
+            if (! is_int($vmid) || $vmid < 100 || $vmid > 999999999) {
+                throw new \InvalidArgumentException(
+                    'Invalid VM id in batch: every id must be an integer between 100 and 999999999. No VM was deleted.'
+                );
+            }
+            $validated[$vmid] = $vmid;
+        }
+
         $results = [];
         $errors = [];
 
-        foreach ($vmids as $vmid) {
+        foreach ($validated as $vmid) {
             try {
-                $results[$vmid] = $this->deleteVM($node, $vmid, $force, $purge);
-            } catch (Exception $e) {
+                $result = $this->deleteVM($node, $vmid, $force, $purge);
+
+                // F-07 (CWE-252): deleteVM() reports most failures as a
+                // returned envelope, not an exception. Only an envelope that
+                // says success === true is an accepted deletion; a failed or
+                // malformed one belongs under 'errors' so a caller reading the
+                // top-level maps never believes a surviving VM was removed.
+                if (is_array($result) && ($result['success'] ?? null) === true) {
+                    $results[$vmid] = $result;
+                } else {
+                    $errors[$vmid] = is_array($result) && is_string($result['message'] ?? null) && $result['message'] !== ''
+                        ? $result['message']
+                        : "Failed to delete VM {$vmid}.";
+                }
+            } catch (\Throwable $e) {
+                // Keep going: one failed delete must not hide what happened
+                // to the rest of the batch.
                 $errors[$vmid] = $this->safeErrorMessage($e, "Failed to delete VM {$vmid}");
             }
         }
